@@ -889,6 +889,8 @@ r.Use(middleware.BodyLimit(1 << 20))
 r.Post("/upload", upload).Use(middleware.BodyLimit(64<<20, middleware.BodyLimitOptions{OnTooLarge: http.HandlerFunc(tooLarge)}))
 ```
 
+The limit nearest the handler counts: here `/upload` takes 64 MiB and every other route 1 MiB. `OnTooLarge` answers before the middleware of the route runs, so set it on the routes, not on the router, when a route has a higher limit.
+
 ### Cache and other headers
 
 `NoStore` sets `Cache-Control: no-store`, `CacheControl(value)` another `Cache-Control`, and `Headers` any headers, before the handler runs, so the handler can still change them. `DefaultImmutable` is a `Cache-Control` for versioned URLs, whose content changes with their version: `public, max-age=31536000, immutable`, kept for a year without asking again. `SecurityHeaders` sets `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Content-Security-Policy` and `X-Robots-Tag`; without options the first three (`nosniff`, `DENY`, `no-referrer`), with options only the ones given, so it also sets a single header for a few routes. Its `ContentSecurityPolicy` is merged into the policy of the response directive by directive, as `CSP` does (see [Content-Security-Policy](#content-security-policy)); the other headers replace earlier values:

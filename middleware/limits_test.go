@@ -3,6 +3,7 @@ package middleware
 import (
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -264,6 +265,134 @@ func TestBodyLimit(t *testing.T) {
 	if response := serveRequest(early, request("123456", -1)); !strings.Contains(response.Body.String(), "handler") {
 		t.Fatalf("unknown length: %q", response.Body.String())
 	}
+}
+
+func TestBodyLimitNearestCounts(t *testing.T) {
+	// readBody answers with the bytes it read and the limit it ran into.
+	readBody := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			_, _ = fmt.Fprintf(w, "%d, over %d", len(body), tooLarge.Limit)
+
+			return
+		}
+
+		_, _ = fmt.Fprintf(w, "%d, %v", len(body), err)
+	})
+
+	// peek reads the first three bytes before the route does.
+	peek := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadFull(r.Body, make([]byte, 3))
+
+			next.ServeHTTP(w, r)
+		})
+	}
+
+	// drain reads the body until it ends or is over the limit.
+	drain := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+
+			next.ServeHTTP(w, r)
+		})
+	}
+
+	// double replaces the body with one twice as long, as decompressing does.
+	double := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, "double: "+err.Error(), http.StatusBadRequest)
+
+				return
+			}
+
+			r.Body = io.NopCloser(strings.NewReader(string(body) + string(body)))
+			next.ServeHTTP(w, r)
+		})
+	}
+
+	// wrap hides the body in another reader.
+	wrap := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.Body = struct{ io.ReadCloser }{r.Body}
+			next.ServeHTTP(w, r)
+		})
+	}
+
+	tests := []struct {
+		name  string
+		chain []func(http.Handler) http.Handler
+		size  int
+		want  string
+	}{
+		{"higher, within", []func(http.Handler) http.Handler{BodyLimit(5), BodyLimit(20)}, 20, "20, <nil>"},
+		{"higher, over", []func(http.Handler) http.Handler{BodyLimit(5), BodyLimit(20)}, 21, "20, over 20"},
+		{"lower, over", []func(http.Handler) http.Handler{BodyLimit(20), BodyLimit(5)}, 6, "5, over 5"},
+		{"three", []func(http.Handler) http.Handler{BodyLimit(5), BodyLimit(2), BodyLimit(20)}, 20, "20, <nil>"},
+		{"part was read", []func(http.Handler) http.Handler{BodyLimit(5), peek, BodyLimit(20)}, 21, "17, over 20"},
+		{"more was read than allowed", []func(http.Handler) http.Handler{BodyLimit(5), peek, BodyLimit(2)}, 5, "0, over 2"},
+		{"was over the limit", []func(http.Handler) http.Handler{BodyLimit(5), drain, BodyLimit(20)}, 10, "0, over 5"},
+		{"wrapped body", []func(http.Handler) http.Handler{BodyLimit(5), wrap, BodyLimit(20)}, 20, "20, <nil>"},
+		{"wrapped body, over", []func(http.Handler) http.Handler{BodyLimit(5), wrap, BodyLimit(20)}, 21, "20, over 20"},
+		{"other body", []func(http.Handler) http.Handler{BodyLimit(20), double, BodyLimit(12)}, 10, "12, over 12"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var handler http.Handler = readBody
+			for i := len(tt.chain) - 1; i >= 0; i-- {
+				handler = tt.chain[i](handler)
+			}
+
+			request := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(strings.Repeat("a", tt.size)))
+			if got := serveRequest(handler, request).Body.String(); got != tt.want {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// Over the limit the server closes the connection, as http.MaxBytesHandler
+// makes it do.
+func TestBodyLimitClosesConnection(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.ReadAll(r.Body); err != nil {
+			http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+		}
+	})
+
+	server := httptest.NewServer(BodyLimit(5)(BodyLimit(20)(handler)))
+	defer server.Close()
+
+	for size, closes := range map[int]bool{20: false, 21: true} {
+		response, err := http.Post(server.URL, "text/plain", strings.NewReader(strings.Repeat("a", size)))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_ = response.Body.Close()
+
+		if response.Close != closes {
+			t.Errorf("%d bytes: closes the connection %t, want %t", size, response.Close, closes)
+		}
+	}
+}
+
+func TestBodyLimitWithoutBody(t *testing.T) {
+	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	request.Body = nil
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil {
+			t.Error("a request without a body got one")
+		}
+	})
+
+	serveRequest(BodyLimit(5)(handler), request)
 }
 
 func TestCacheHeaders(t *testing.T) {
